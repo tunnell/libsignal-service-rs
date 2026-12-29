@@ -179,12 +179,11 @@ impl SignalWebSocketProcess {
             (Type::Request, Some(request), _) => {
                 let (sink, recv) = oneshot::channel();
                 tracing::trace!("sending request with body");
-                self.request_sink.send((request, sink)).await.map_err(
-                    |_| ServiceError::WsClosing {
-                        reason: "request handler failed",
-                    },
-                )?;
-                self.outgoing_responses.push(Box::pin(recv));
+                if self.request_sink.send((request, sink)).await.is_ok() {
+                    self.outgoing_responses.push(Box::pin(recv));
+                } else {
+                    tracing::debug!("nobody takes requests, left unanswered");
+                }
 
                 Ok(())
             },
@@ -646,5 +645,66 @@ impl WebSocketResponseMessage {
             .as_ref()
             .ok_or(ServiceError::UnsupportedContent)
             .and_then(|b| serde_json::from_slice(b).map_err(Into::into))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prost::Message;
+
+    fn frame(id: u64) -> WsFrame {
+        let message = WebSocketMessage {
+            r#type: Some(web_socket_message::Type::Request.into()),
+            request: Some(WebSocketRequestMessage {
+                id: Some(id),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        WsFrame::Binary(message.encode_to_vec())
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_sent_when_nobody_takes_the_next_request() {
+        let (ws_outgoing, sent) = async_channel::unbounded();
+        let (server, ws_incoming) = async_channel::unbounded();
+        let (application, requests) = mpsc::channel(1);
+        let (request_sink, mut taken) = mpsc::unbounded();
+        let process = SignalWebSocketProcess {
+            keep_alive_path: String::new(),
+            requests,
+            request_sink,
+            outgoing_requests: HashMap::new(),
+            outgoing_keep_alive_set: HashSet::new(),
+            outgoing_responses: FuturesUnordered::new(),
+            ws_outgoing,
+            ws_incoming,
+            last_close_code: Default::default(),
+        };
+        process.outgoing_responses.push(Box::pin(future::pending()));
+
+        let answered = async {
+            server.send(Ok(frame(1))).await.unwrap();
+            let (_, responder) = taken.next().await.unwrap();
+            drop(taken);
+            server.send(Ok(frame(2))).await.unwrap();
+            let response = WebSocketResponseMessage {
+                id: Some(1),
+                ..Default::default()
+            };
+            responder.send(response).unwrap();
+            while let Ok(WsFrame::Binary(frame)) = sent.recv().await {
+                let message = WebSocketMessage::decode(&frame[..]).unwrap();
+                if let Some(response) = message.response {
+                    drop(application);
+                    return response.id;
+                }
+            }
+            None
+        };
+        let (answered, ended) = future::join(answered, process.run()).await;
+        assert_eq!(answered, Some(1));
+        assert!(ended.is_ok());
     }
 }

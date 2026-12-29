@@ -256,7 +256,7 @@ where
                         .parse_source_service_id()
                         .expect("prekey bundle format"),
                     sender_device: envelope.source_device().try_into()?,
-                    timestamp: envelope.server_timestamp(),
+                    timestamp: envelope.timestamp(),
                     needs_receipt: false,
                     unidentified_sender: false,
                     was_plaintext: false,
@@ -301,7 +301,7 @@ where
                         .parse_source_service_id()
                         .expect("plaintext content format"),
                     sender_device: envelope.source_device().try_into()?,
-                    timestamp: envelope.server_timestamp(),
+                    timestamp: envelope.timestamp(),
                     needs_receipt: false,
                     unidentified_sender: false,
                     was_plaintext: true,

@@ -423,11 +423,13 @@ where
             .await;
 
         let needs_sync = match &result {
-            Ok(SentMessage { needs_sync, .. }) => *needs_sync,
-            _ => false,
+            Ok(SentMessage { needs_sync, .. }) => {
+                *needs_sync || is_multi_device
+            },
+            Err(_) => false,
         };
 
-        if needs_sync || is_multi_device {
+        if needs_sync {
             let sync_body = if sync_message {
                 Some(content_body)
             } else {

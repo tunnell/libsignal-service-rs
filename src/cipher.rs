@@ -139,9 +139,8 @@ where
             }
 
             if message.sync_message.is_some()
-                && plaintext.metadata.sender.aci().map(Uuid::from)
-                    != Some(local_service.raw_uuid())
-                && local_service.kind() == ServiceIdKind::Aci
+                && (plaintext.metadata.sender.aci() != local_service.aci()
+                    || local_service.kind() == ServiceIdKind::Pni)
             {
                 tracing::warn!("Source is not ourself.");
                 return Ok(None);

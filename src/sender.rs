@@ -68,6 +68,7 @@ pub struct SentMessage {
     pub used_identity_key: IdentityKey,
     pub unidentified: bool,
     pub needs_sync: bool,
+    pub unsent_copy: Option<ContentBody>,
 }
 
 /// Attachment specification to be used for uploading.
@@ -411,7 +412,7 @@ where
         }
 
         // try to send the original message to all the recipient's devices
-        let result = self
+        let mut result = self
             .try_send_message(
                 *recipient,
                 unidentified_access.as_ref(),
@@ -444,18 +445,17 @@ where
             };
             if let Some(body) = sync_body {
                 debug!("sending multi-device sync message");
-                if let Err(error) = self
-                    .try_send_message(
-                        self.local_aci.into(),
-                        None,
-                        &body,
-                        timestamp,
-                        false,
-                        false,
-                    )
-                    .await
-                {
+                if let Err(error) = self.send_copy(&body, timestamp).await {
                     error!(%error, "failed to send a synchronization message");
+                    if let (
+                        Ok(sent),
+                        MessageSenderError::ServiceError(
+                            ServiceError::WsClosing { .. },
+                        ),
+                    ) = (&mut result, error)
+                    {
+                        sent.unsent_copy = Some(body);
+                    }
                 }
             }
         }
@@ -470,6 +470,22 @@ where
         }
 
         result
+    }
+
+    pub async fn send_copy(
+        &mut self,
+        copy: &ContentBody,
+        timestamp: u64,
+    ) -> SendMessageResult {
+        self.try_send_message(
+            self.local_aci.into(),
+            None,
+            copy,
+            timestamp,
+            false,
+            false,
+        )
+        .await
     }
 
     /// Send a message to the recipients in a group.
@@ -622,6 +638,7 @@ where
                         used_identity_key,
                         unidentified: unidentified_access.is_some(),
                         needs_sync,
+                        unsent_copy: None,
                     });
                 },
                 Err(ServiceError::Unauthorized)

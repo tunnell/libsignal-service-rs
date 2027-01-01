@@ -179,6 +179,14 @@ impl MessagePipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        transport::WsFrame,
+        websocket::tests::{connect, Server},
+    };
+    use futures::{
+        executor::LocalPool, future::Either, stream::LocalBoxStream,
+    };
+    use std::time::Duration;
 
     /// A handle, and what the websocket would send the server for it.
     fn handle() -> (AckHandle, oneshot::Receiver<WebSocketResponseMessage>) {
@@ -218,5 +226,201 @@ mod tests {
         let (ack, acked) = handle();
         ack.ack();
         assert_eq!(acked.await.expect("answered").status, Some(200));
+    }
+
+    const MESSAGE: &str = "/api/v1/message";
+    const QUEUE_EMPTY: &str = "/api/v1/queue/empty";
+
+    type Identified = SignalWebSocket<websocket::Identified>;
+    type Items = LocalBoxStream<'static, Result<Incoming, ServiceError>>;
+
+    struct Connection {
+        pool: LocalPool,
+        server: Server,
+        items: Items,
+    }
+
+    fn receive() -> (Connection, Identified) {
+        let (pool, server, ws) = connect();
+        let items = MessagePipe::from_socket(ws.clone()).stream();
+        let items = items.boxed_local();
+        let connection = Connection {
+            pool,
+            server,
+            items,
+        };
+        (connection, ws)
+    }
+
+    impl Connection {
+        fn give(&self, frame: WsFrame) {
+            self.server.to_client.try_send(Ok(frame)).unwrap();
+        }
+
+        fn request(&self, id: u64, path: &str, body: Option<Vec<u8>>) {
+            let message = WebSocketMessage {
+                r#type: Some(web_socket_message::Type::Request.into()),
+                request: Some(WebSocketRequestMessage {
+                    id: Some(id),
+                    verb: Some("PUT".into()),
+                    path: Some(path.into()),
+                    body,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            self.give(WsFrame::Binary(message.encode_to_vec()));
+        }
+
+        fn envelope(&self, id: u64) {
+            let envelope = Envelope {
+                timestamp: Some(id),
+                ..Default::default()
+            };
+            self.request(id, MESSAGE, Some(envelope.encode_to_vec()));
+        }
+
+        fn close(&self) {
+            self.give(WsFrame::Close {
+                code: 1001,
+                reason: String::new(),
+            });
+        }
+
+        fn next(&mut self) -> Option<Result<Incoming, ServiceError>> {
+            let late = futures_timer::Delay::new(Duration::from_secs(5));
+            let next = future::select(self.items.next(), late);
+            match self.pool.run_until(next) {
+                Either::Left((item, _)) => item,
+                Either::Right(_) => panic!("nothing came"),
+            }
+        }
+
+        fn handle_of(&mut self, id: u64) -> AckHandle {
+            match self.next() {
+                Some(Ok(Incoming::Envelope { envelope, ack })) => {
+                    assert_eq!(envelope.timestamp, Some(id));
+                    ack
+                },
+                other => panic!("envelope {id} expected, got {other:?}"),
+            }
+        }
+
+        fn sent(&mut self) -> Vec<WebSocketMessage> {
+            self.pool.run_until_stalled();
+            let frames =
+                std::iter::from_fn(|| self.server.from_client.try_recv().ok());
+            frames
+                .map(|frame| match frame {
+                    WsFrame::Binary(frame) => {
+                        WebSocketMessage::decode(&frame[..]).unwrap()
+                    },
+                    other => panic!("unexpected frame {other:?}"),
+                })
+                .collect()
+        }
+
+        fn answers(&mut self) -> Vec<(u64, u32)> {
+            let sent = self.sent().into_iter();
+            let mut answers: Vec<_> = sent
+                .filter_map(|message| message.response)
+                .map(|response| (response.id(), response.status()))
+                .collect();
+            answers.sort();
+            answers
+        }
+    }
+
+    #[test]
+    fn every_request_is_answered_once_and_an_envelope_by_its_handle() {
+        let (mut connection, _ws) = receive();
+        connection.envelope(1);
+        connection.request(2, MESSAGE, Some(vec![0xff]));
+        connection.request(3, MESSAGE, None);
+        connection.request(4, QUEUE_EMPTY, None);
+        connection.request(5, "/api/v1/unknown", None);
+        connection.envelope(6);
+
+        let first = connection.handle_of(1);
+        assert!(matches!(connection.next(), Some(Err(_))));
+        assert!(matches!(connection.next(), Some(Err(_))));
+        assert!(matches!(connection.next(), Some(Ok(Incoming::QueueEmpty))));
+        let last = connection.handle_of(6);
+        assert_eq!(
+            connection.answers(),
+            [(2, 500), (3, 500), (4, 200), (5, 400)]
+        );
+
+        first.ack();
+        assert_eq!(connection.answers(), [(1, 200)]);
+        drop(last);
+        assert_eq!(connection.answers(), [(6, 500)]);
+    }
+
+    #[test]
+    fn what_came_before_a_close_is_handed_out_and_not_answered() {
+        let (mut connection, _ws) = receive();
+        connection.envelope(1);
+        connection.envelope(2);
+        connection.request(3, QUEUE_EMPTY, None);
+        connection.close();
+
+        let first = connection.handle_of(1);
+        let second = connection.handle_of(2);
+        assert!(matches!(connection.next(), Some(Ok(Incoming::QueueEmpty))));
+        assert!(connection.next().is_none());
+        first.ack();
+        second.ack();
+        assert_eq!(connection.answers(), []);
+    }
+
+    #[test]
+    fn a_close_is_read_before_an_answer_is_sent() {
+        let (mut connection, _ws) = receive();
+        connection.envelope(1);
+        connection.handle_of(1).ack();
+        connection.close();
+        assert_eq!(connection.answers(), []);
+    }
+
+    #[test]
+    fn answers_are_sent_while_a_handle_to_the_websocket_is_left() {
+        for (left, answers) in [(true, vec![(1, 200)]), (false, vec![])] {
+            let (mut connection, ws) = receive();
+            connection.envelope(1);
+            let first = connection.handle_of(1);
+            connection.items = stream::pending().boxed_local();
+            let _ws = left.then_some(ws);
+            first.ack();
+            assert_eq!(connection.answers(), answers);
+        }
+    }
+
+    #[test]
+    fn a_dropped_stream_leaves_the_connection_open() {
+        let (mut connection, mut ws) = receive();
+        for id in 1..=3 {
+            connection.envelope(id);
+        }
+        let first = connection.handle_of(1);
+        connection.items = stream::pending().boxed_local();
+        assert_eq!(connection.answers(), [(2, 500)]);
+        first.ack();
+        assert_eq!(connection.answers(), [(1, 200)]);
+
+        connection.envelope(4);
+        assert_eq!(connection.answers(), []);
+        assert!(!ws.is_closed());
+        let request = WebSocketRequestMessage {
+            id: Some(5),
+            ..Default::default()
+        };
+        connection.pool.run_until(async {
+            let _ = ws.request(request).now_or_never();
+        });
+        let sent = connection.sent().into_iter();
+        let requests: Vec<_> =
+            sent.filter_map(|m| m.request).map(|r| r.id()).collect();
+        assert_eq!(requests, [5]);
     }
 }

@@ -649,9 +649,59 @@ impl WebSocketResponseMessage {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::transport::{
+        set_http_client, BasicAuth, HeaderMap, HttpClient, HttpError,
+        HttpRequest, HttpResponse,
+    };
+    use futures::{executor::LocalPool, task::LocalSpawnExt};
     use prost::Message;
+
+    struct NoHttp;
+
+    #[async_trait::async_trait(?Send)]
+    impl HttpClient for NoHttp {
+        async fn execute(
+            &self,
+            _: HttpRequest,
+        ) -> Result<HttpResponse, HttpError> {
+            unreachable!()
+        }
+
+        async fn connect_websocket(
+            &self,
+            _: url::Url,
+            _: HeaderMap,
+            _: Option<BasicAuth>,
+        ) -> Result<WebSocketChannels, HttpError> {
+            unreachable!()
+        }
+    }
+
+    pub(crate) struct Server {
+        pub to_client: async_channel::Sender<Result<WsFrame, HttpError>>,
+        pub from_client: async_channel::Receiver<WsFrame>,
+    }
+
+    pub(crate) fn connect<C: WebSocketType>(
+    ) -> (LocalPool, Server, SignalWebSocket<C>) {
+        set_http_client(Arc::new(NoHttp));
+        let (outgoing, from_client) = async_channel::unbounded();
+        let (to_client, incoming) = async_channel::unbounded();
+        let (ws, task) = SignalWebSocket::new(
+            WebSocketChannels { outgoing, incoming },
+            "/v1/keepalive".into(),
+            PushService::new(SignalServers::Staging, None, ""),
+        );
+        let pool = LocalPool::new();
+        pool.spawner().spawn_local(task).unwrap();
+        let server = Server {
+            to_client,
+            from_client,
+        };
+        (pool, server, ws)
+    }
 
     fn frame(id: u64) -> WsFrame {
         let message = WebSocketMessage {

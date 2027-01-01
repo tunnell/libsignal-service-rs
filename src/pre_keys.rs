@@ -181,8 +181,28 @@ pub struct PreKeyState {
 }
 
 pub(crate) const PRE_KEY_MINIMUM: u32 = 10;
-pub(crate) const PRE_KEY_BATCH_SIZE: u32 = 100;
+// Keys are persisted individually before the single upload. At ~2.6s
+// per kyber record on Precursor flash, upstream's 100 outlives the
+// websocket; the failed upload then regenerates at higher ids on every
+// reconnect. 25 fits inside a socket lifetime and still clears
+// PRE_KEY_MINIMUM. Idempotent re-upload is upstream #462.
+pub(crate) const PRE_KEY_BATCH_SIZE: u32 = 25;
 pub(crate) const PRE_KEY_MEDIUM_MAX_VALUE: u32 = 0xFFFFFF;
+
+/// Yield once, self-waking. Lets keepalives and user traffic run
+/// between per-key writes, which block for seconds on slow flash.
+fn yield_now() -> impl std::future::Future<Output = ()> {
+    let mut yielded = false;
+    std::future::poll_fn(move |cx| {
+        if yielded {
+            std::task::Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    })
+}
 
 pub(crate) async fn replenish_pre_keys<R: Rng + CryptoRng, P: PreKeysStore>(
     protocol_store: &mut P,
@@ -220,6 +240,7 @@ pub(crate) async fn replenish_pre_keys<R: Rng + CryptoRng, P: PreKeysStore>(
         protocol_store
                     .save_pre_key(pre_key_id, &pre_key_record)
                     .instrument(tracing::trace_span!(parent: &span, "save pre key", ?pre_key_id)).await?;
+        yield_now().await;
         // TODO: Shouldn't this also remove the previous pre-keys from storage?
         //       I think we might want to update the storage, and then sync the storage to the
         //       server.
@@ -241,6 +262,7 @@ pub(crate) async fn replenish_pre_keys<R: Rng + CryptoRng, P: PreKeysStore>(
         protocol_store
                     .save_kyber_pre_key(pre_key_id, &pre_key_record)
                     .instrument(tracing::trace_span!(parent: &span, "save kyber pre key", ?pre_key_id)).await?;
+        yield_now().await;
         // TODO: Shouldn't this also remove the previous pre-keys from storage?
         //       I think we might want to update the storage, and then sync the storage to the
         //       server.

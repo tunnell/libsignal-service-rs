@@ -48,11 +48,11 @@ impl Contact {
         avatar_data: Option<Bytes>,
     ) -> Result<Self, ParseContactError> {
         Ok(Self {
-            uuid: contact_details
-                .aci
-                .as_ref()
-                .ok_or(ParseContactError::MissingUuid)?
-                .parse()?,
+            uuid: crate::utils::parse_uuid_with_fallback(
+                contact_details.aci_binary.as_deref(),
+                contact_details.aci.as_deref(),
+            )
+            .ok_or(ParseContactError::MissingUuid)?,
             phone_number: contact_details.number.as_ref().and_then(|n| {
                 n.parse::<E164>()
                     .inspect_err(|e| {
@@ -78,5 +78,38 @@ impl Contact {
                 }
             }),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ACI: Uuid = Uuid::from_u128(1);
+
+    fn read(
+        aci_binary: Option<Uuid>,
+        aci: Option<Uuid>,
+    ) -> Result<Contact, ParseContactError> {
+        let details = crate::proto::ContactDetails {
+            aci_binary: aci_binary.map(|aci| aci.as_bytes().to_vec()),
+            aci: aci.map(|aci| aci.to_string()),
+            ..Default::default()
+        };
+        Contact::from_proto(details, None)
+    }
+
+    #[test]
+    fn a_contact_is_named_by_the_binary_or_the_text_field() {
+        assert_eq!(read(None, Some(ACI)).unwrap().uuid, ACI);
+        assert_eq!(read(Some(ACI), None).unwrap().uuid, ACI);
+    }
+
+    #[test]
+    fn a_contact_with_neither_field_is_refused() {
+        assert!(matches!(
+            read(None, None),
+            Err(ParseContactError::MissingUuid)
+        ));
     }
 }

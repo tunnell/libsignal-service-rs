@@ -68,6 +68,7 @@ pub struct SentMessage {
     pub used_identity_key: IdentityKey,
     pub unidentified: bool,
     pub needs_sync: bool,
+    pub unsent_copy: Option<ContentBody>,
 }
 
 /// Attachment specification to be used for uploading.
@@ -411,7 +412,7 @@ where
         }
 
         // try to send the original message to all the recipient's devices
-        let result = self
+        let mut result = self
             .try_send_message(
                 *recipient,
                 unidentified_access.as_ref(),
@@ -423,11 +424,13 @@ where
             .await;
 
         let needs_sync = match &result {
-            Ok(SentMessage { needs_sync, .. }) => *needs_sync,
-            _ => false,
+            Ok(SentMessage { needs_sync, .. }) => {
+                *needs_sync || is_multi_device
+            },
+            Err(_) => false,
         };
 
-        if needs_sync || is_multi_device {
+        if needs_sync {
             let sync_body = if sync_message {
                 Some(content_body)
             } else {
@@ -442,15 +445,18 @@ where
             };
             if let Some(body) = sync_body {
                 debug!("sending multi-device sync message");
-                self.try_send_message(
-                    self.local_aci.into(),
-                    None,
-                    &body,
-                    timestamp,
-                    false,
-                    false,
-                )
-                .await?;
+                if let Err(error) = self.send_copy(&body, timestamp).await {
+                    error!(%error, "failed to send a synchronization message");
+                    if let (
+                        Ok(sent),
+                        MessageSenderError::ServiceError(
+                            ServiceError::WsClosing { .. },
+                        ),
+                    ) = (&mut result, error)
+                    {
+                        sent.unsent_copy = Some(body);
+                    }
+                }
             }
         }
 
@@ -464,6 +470,22 @@ where
         }
 
         result
+    }
+
+    pub async fn send_copy(
+        &mut self,
+        copy: &ContentBody,
+        timestamp: u64,
+    ) -> SendMessageResult {
+        self.try_send_message(
+            self.local_aci.into(),
+            None,
+            copy,
+            timestamp,
+            false,
+            false,
+        )
+        .await
     }
 
     /// Send a message to the recipients in a group.
@@ -616,6 +638,7 @@ where
                         used_identity_key,
                         unidentified: unidentified_access.is_some(),
                         needs_sync,
+                        unsent_copy: None,
                     });
                 },
                 Err(ServiceError::Unauthorized)
@@ -1112,5 +1135,197 @@ where
             }),
             ..SyncMessage::with_padding(&mut rng())
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        proto::{
+            web_socket_message, DataMessage, WebSocketMessage,
+            WebSocketResponseMessage,
+        },
+        transport::WsFrame,
+        websocket::tests::connect,
+    };
+    use futures::task::LocalSpawnExt;
+    use libsignal_protocol::{
+        kem, GenericSignedPreKey, InMemSignalProtocolStore, KeyPair,
+        KyberPreKeyRecord, PreKeyBundle, ProtocolAddress, SessionStore,
+    };
+    use prost::Message;
+    use std::{cell::RefCell, rc::Rc};
+
+    thread_local! {
+        static DELETED: RefCell<Vec<ProtocolAddress>> =
+            const { RefCell::new(vec![]) };
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl SessionStoreExt for InMemSignalProtocolStore {
+        async fn get_sub_device_sessions(
+            &self,
+            name: &ServiceId,
+        ) -> Result<Vec<DeviceId>, SignalProtocolError> {
+            let second = device(2);
+            let address = name.to_protocol_address(second);
+            let has_session = self.load_session(&address).await?.is_some()
+                && !DELETED.with_borrow(|deleted| deleted.contains(&address));
+            Ok(has_session.then_some(second).into_iter().collect())
+        }
+
+        async fn delete_session(
+            &self,
+            address: &ProtocolAddress,
+        ) -> Result<(), SignalProtocolError> {
+            DELETED.with_borrow_mut(|deleted| deleted.push(address.clone()));
+            Ok(())
+        }
+
+        async fn delete_all_sessions(
+            &self,
+            _: &ServiceId,
+        ) -> Result<usize, SignalProtocolError> {
+            unreachable!()
+        }
+    }
+
+    fn device(id: u32) -> DeviceId {
+        DeviceId::try_from(id).unwrap()
+    }
+
+    fn keys_of(device: DeviceId, identity: &IdentityKeyPair) -> PreKeyBundle {
+        let signed = KeyPair::generate(&mut rng()).public_key;
+        let kyber = KyberPreKeyRecord::generate(
+            kem::KeyType::Kyber1024,
+            1.into(),
+            identity.private_key(),
+        )
+        .unwrap();
+        let signature = identity
+            .private_key()
+            .calculate_signature(&signed.serialize(), &mut rng())
+            .unwrap();
+        PreKeyBundle::new(
+            1,
+            device,
+            None,
+            1.into(),
+            signed,
+            signature.into(),
+            1.into(),
+            kyber.public_key().unwrap(),
+            kyber.signature().unwrap(),
+            *identity.identity_key(),
+        )
+        .unwrap()
+    }
+
+    async fn store_with_sessions(
+        own: IdentityKeyPair,
+        peer: &ServiceId,
+    ) -> InMemSignalProtocolStore {
+        let mut store = InMemSignalProtocolStore::new(own, 1).unwrap();
+        let identity = IdentityKeyPair::generate(&mut rng());
+        for id in [1, 2] {
+            process_prekey_bundle(
+                &peer.to_protocol_address(device(id)),
+                &mut store.session_store,
+                &mut store.identity_store,
+                &keys_of(device(id), &identity),
+                SystemTime::now(),
+                &mut rng(),
+            )
+            .await
+            .unwrap();
+        }
+        store
+    }
+
+    fn assert_sent_again_to_the_first_device(status: u32, refusal: &str) {
+        let (mut pool, server, ws) = connect();
+        let (_, _, unidentified_ws) = connect();
+        let refusal = (status, refusal.as_bytes().to_vec());
+        let sent_to = Rc::new(RefCell::new(vec![]));
+        let devices = sent_to.clone();
+        let answers = async move {
+            let mut refusal = Some(refusal);
+            while let Ok(WsFrame::Binary(frame)) =
+                server.from_client.recv().await
+            {
+                let message = WebSocketMessage::decode(&frame[..]).unwrap();
+                let request = message.request.unwrap();
+                if !request.path().starts_with("/v1/messages/") {
+                    continue;
+                }
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body()).unwrap();
+                let messages = body["messages"].as_array().unwrap();
+                let to = messages.iter().map(|m| {
+                    m["destinationDeviceId"].as_u64().expect("a device")
+                });
+                devices.borrow_mut().push(to.collect::<HashSet<_>>());
+                let (status, body) = refusal
+                    .take()
+                    .unwrap_or((200, br#"{"needsSync":false}"#.to_vec()));
+                let answer = WebSocketMessage {
+                    r#type: Some(web_socket_message::Type::Response.into()),
+                    response: Some(WebSocketResponseMessage {
+                        id: request.id,
+                        status: Some(status),
+                        body: Some(body),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                let frame = WsFrame::Binary(answer.encode_to_vec());
+                server.to_client.send(Ok(frame)).await.unwrap();
+            }
+        };
+        pool.spawner().spawn_local(answers).unwrap();
+
+        let own = Aci::from(Uuid::from_u128(1));
+        let peer = ServiceId::from(Aci::from(Uuid::from_u128(2)));
+        let identity = IdentityKeyPair::generate(&mut rng());
+        let store = pool.run_until(store_with_sessions(identity, &peer));
+        let own_address = ServiceId::from(own).to_protocol_address(device(1));
+        let mut sender = MessageSender::new(
+            ws.clone(),
+            unidentified_ws,
+            ws.unidentified_push_service.clone(),
+            ServiceCipher::new(store.clone(), vec![], own_address.unwrap()),
+            store,
+            own,
+            Uuid::from_u128(3),
+            identity,
+            None,
+            device(1),
+        );
+        let message = DataMessage::default();
+        let sent = sender.send_message(&peer, None, message, 1, false, false);
+        pool.run_until(sent).unwrap();
+
+        assert_eq!(
+            *sent_to.borrow(),
+            [HashSet::from([1, 2]), HashSet::from([1])]
+        );
+        assert_eq!(
+            DELETED.take(),
+            [peer.to_protocol_address(device(2)).unwrap()]
+        );
+    }
+
+    #[test]
+    fn a_message_is_sent_again_without_a_device_that_is_gone() {
+        assert_sent_again_to_the_first_device(
+            409,
+            r#"{"missingDevices":[],"extraDevices":[2]}"#,
+        );
+    }
+
+    #[test]
+    fn a_message_is_sent_again_without_a_stale_session() {
+        assert_sent_again_to_the_first_device(410, r#"{"staleDevices":[2]}"#);
     }
 }

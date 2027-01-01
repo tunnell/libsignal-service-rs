@@ -139,9 +139,8 @@ where
             }
 
             if message.sync_message.is_some()
-                && plaintext.metadata.sender.aci().map(Uuid::from)
-                    != Some(local_service.raw_uuid())
-                && local_service.kind() == ServiceIdKind::Aci
+                && (plaintext.metadata.sender.aci() != local_service.aci()
+                    || local_service.kind() == ServiceIdKind::Pni)
             {
                 tracing::warn!("Source is not ourself.");
                 return Ok(None);
@@ -218,7 +217,7 @@ where
         }
 
         if destination_service_id.kind() == ServiceIdKind::Pni
-            && envelope.source_service_id.is_none()
+            && envelope.parse_source_service_id().is_none()
         {
             tracing::warn!("received sealed sender message to our PNI; ignoring invalid message");
             return Err(ServiceError::InvalidFrame {
@@ -257,7 +256,7 @@ where
                         .parse_source_service_id()
                         .expect("prekey bundle format"),
                     sender_device: envelope.source_device().try_into()?,
-                    timestamp: envelope.server_timestamp(),
+                    timestamp: envelope.timestamp(),
                     needs_receipt: false,
                     unidentified_sender: false,
                     was_plaintext: false,
@@ -302,7 +301,7 @@ where
                         .parse_source_service_id()
                         .expect("plaintext content format"),
                     sender_device: envelope.source_device().try_into()?,
-                    timestamp: envelope.server_timestamp(),
+                    timestamp: envelope.timestamp(),
                     needs_receipt: false,
                     unidentified_sender: false,
                     was_plaintext: true,
@@ -394,7 +393,10 @@ where
                     );
                 };
 
-                let needs_receipt = if envelope.source_service_id.is_some() {
+                let needs_receipt = if envelope
+                    .parse_source_service_id()
+                    .is_some()
+                {
                     tracing::warn!(?envelope, "Received an unidentified delivery over an identified channel.  Marking needs_receipt=false");
                     false
                 } else {

@@ -268,6 +268,7 @@ pub trait PreKeysStore:
             self.mark_stale_one_time_ec_pre_keys(now).await?;
             for key in pre_keys {
                 self.save_pre_key(key.id()?, key).await?;
+                tokio::task::yield_now().await;
             }
 
             // Record the last id of the batch (pre-upload).
@@ -281,6 +282,7 @@ pub trait PreKeysStore:
             // `save_kyber_pre_key` is the one-time path.
             for key in pq_pre_keys {
                 self.save_kyber_pre_key(key.id()?, key).await?;
+                tokio::task::yield_now().await;
             }
 
             let last = pq_pre_keys.last().expect("non-empty");
@@ -598,4 +600,187 @@ where
         .collect();
     stale.sort_by_key(|x| std::cmp::Reverse(x.1));
     stale
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{DateTime, Utc};
+    use futures::{future::Either, pin_mut};
+    use libsignal_protocol::InMemSignalProtocolStore;
+
+    use super::*;
+
+    type Result<T> = std::result::Result<T, SignalProtocolError>;
+
+    /// Only what one-time keys need.
+    #[async_trait(?Send)]
+    impl KyberPreKeyStoreExt for InMemSignalProtocolStore {
+        async fn store_last_resort_kyber_pre_key(
+            &mut self,
+            _: KyberPreKeyId,
+            _: &KyberPreKeyRecord,
+        ) -> Result<()> {
+            unimplemented!()
+        }
+
+        async fn load_last_resort_kyber_pre_keys(
+            &self,
+        ) -> Result<Vec<KyberPreKeyRecord>> {
+            unimplemented!()
+        }
+
+        async fn remove_kyber_pre_key(
+            &mut self,
+            _: KyberPreKeyId,
+        ) -> Result<()> {
+            unimplemented!()
+        }
+
+        async fn mark_stale_one_time_kyber_pre_keys(
+            &mut self,
+            _: DateTime<Utc>,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn delete_all_stale_one_time_kyber_pre_keys(
+            &mut self,
+            _: DateTime<Utc>,
+            _: usize,
+        ) -> Result<()> {
+            unimplemented!()
+        }
+    }
+
+    #[async_trait(?Send)]
+    impl SignedPreKeyStoreExt for InMemSignalProtocolStore {
+        async fn load_signed_pre_keys(
+            &self,
+        ) -> Result<Vec<SignedPreKeyRecord>> {
+            unimplemented!()
+        }
+
+        async fn remove_signed_pre_key(
+            &mut self,
+            _: SignedPreKeyId,
+        ) -> Result<()> {
+            unimplemented!()
+        }
+    }
+
+    #[async_trait(?Send)]
+    impl PreKeysStore for InMemSignalProtocolStore {
+        async fn last_pre_key_id(&self) -> Result<u32> {
+            Ok(0)
+        }
+
+        async fn last_signed_pre_key_id(&self) -> Result<u32> {
+            unimplemented!()
+        }
+
+        async fn last_pq_pre_key_id(&self) -> Result<u32> {
+            Ok(0)
+        }
+
+        async fn set_last_pre_key_id(&mut self, _: u32) -> Result<()> {
+            Ok(())
+        }
+
+        async fn set_last_signed_pre_key_id(&mut self, _: u32) -> Result<()> {
+            unimplemented!()
+        }
+
+        async fn set_last_pq_pre_key_id(&mut self, _: u32) -> Result<()> {
+            Ok(())
+        }
+
+        async fn active_signed_prekey_id(
+            &self,
+        ) -> Result<Option<SignedPreKeyId>> {
+            unimplemented!()
+        }
+
+        async fn active_last_resort_kyber_prekey_id(
+            &self,
+        ) -> Result<Option<KyberPreKeyId>> {
+            unimplemented!()
+        }
+
+        async fn set_active_signed_prekey_id(
+            &mut self,
+            _: SignedPreKeyId,
+        ) -> Result<()> {
+            unimplemented!()
+        }
+
+        async fn set_active_last_resort_kyber_prekey_id(
+            &mut self,
+            _: KyberPreKeyId,
+        ) -> Result<()> {
+            unimplemented!()
+        }
+
+        async fn last_prekey_rotation(&self) -> Result<Option<DateTime<Utc>>> {
+            unimplemented!()
+        }
+
+        async fn set_last_prekey_rotation(
+            &mut self,
+            _: DateTime<Utc>,
+        ) -> Result<()> {
+            unimplemented!()
+        }
+
+        async fn mark_stale_one_time_ec_pre_keys(
+            &mut self,
+            _: DateTime<Utc>,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn delete_all_stale_one_time_ec_pre_keys(
+            &mut self,
+            _: DateTime<Utc>,
+            _: usize,
+        ) -> Result<()> {
+            unimplemented!()
+        }
+    }
+
+    fn store() -> (InMemSignalProtocolStore, IdentityKeyPair) {
+        let identity = IdentityKeyPair::generate(&mut rand::rng());
+        let store = InMemSignalProtocolStore::new(identity, 1).unwrap();
+        (store, identity)
+    }
+
+    #[tokio::test]
+    async fn others_run_between_two_keys() {
+        let (mut store, identity) = store();
+        let (ec, kyber) = generate_one_time_pre_keys(
+            &mut store,
+            &mut rand::rng(),
+            &identity,
+            3,
+            2,
+        )
+        .await
+        .unwrap();
+
+        let mut turns = 0;
+        let others = async {
+            loop {
+                turns += 1;
+                tokio::task::yield_now().await;
+            }
+        };
+        {
+            let stored = store.store_one_time_pre_key_bundle(&ec, &kyber);
+            pin_mut!(others);
+            match futures::future::select(stored, others).await {
+                Either::Left((stored, _)) => stored.unwrap(),
+                Either::Right((never, _)) => never,
+            }
+        }
+        assert_eq!(turns, 5);
+    }
 }

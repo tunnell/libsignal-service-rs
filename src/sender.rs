@@ -73,6 +73,9 @@ pub struct SentMessage {
     pub used_identity_key: IdentityKey,
     pub unidentified: bool,
     pub needs_sync: bool,
+    /// The copy for the own devices, if a closing connection cut it off.
+    /// To be sent with [`MessageSender::send_copy`] on a new one.
+    pub unsent_copy: Option<ContentBody>,
 }
 
 /// Attachment specification to be used for uploading.
@@ -406,7 +409,7 @@ where
         }
 
         // try to send the original message to all the recipient's devices
-        let result = self
+        let mut result = self
             .try_send_message(
                 *recipient,
                 unidentified_access,
@@ -439,23 +442,38 @@ where
             };
             if let Some(body) = sync_body {
                 debug!("sending multi-device sync message");
-                if let Err(error) = self
-                    .try_send_message(
-                        self.local_aci.into(),
-                        None,
-                        &body,
-                        timestamp,
-                        false,
-                        false,
-                    )
-                    .await
-                {
+                if let Err(error) = self.send_copy(&body, timestamp).await {
                     error!(%error, "failed to send a synchronization message");
+                    if let (
+                        Ok(sent),
+                        MessageSenderError::ServiceError(
+                            ServiceError::WsClosing { .. },
+                        ),
+                    ) = (&mut result, error)
+                    {
+                        sent.unsent_copy = Some(body);
+                    }
                 }
             }
         }
 
         result
+    }
+
+    pub async fn send_copy(
+        &mut self,
+        copy: &ContentBody,
+        timestamp: u64,
+    ) -> SendMessageResult {
+        self.try_send_message(
+            self.local_aci.into(),
+            None,
+            copy,
+            timestamp,
+            false,
+            false,
+        )
+        .await
     }
 
     /// Send a message to the recipients in a group.
@@ -676,6 +694,7 @@ where
                         used_identity_key,
                         unidentified: unidentified_access.is_some(),
                         needs_sync,
+                        unsent_copy: None,
                     });
                 },
                 Err(ServiceError::Unauthorized)
@@ -1379,6 +1398,21 @@ mod tests {
     async fn a_message_is_sent_when_only_the_copy_is_refused() {
         let (messages, sent) = send_with_a_copy(&[SENT, (500, "")]).await;
         assert_message_and_copy(messages);
-        assert_eq!(sent.unwrap().recipient, Aci::from(PEER));
+        let sent = sent.unwrap();
+        assert_eq!(sent.recipient, Aci::from(PEER));
+        assert!(sent.unsent_copy.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_copy_cut_off_by_a_closed_connection_is_handed_back() {
+        let (messages, sent) = send_with_a_copy(&[SENT]).await;
+        assert_message_and_copy(messages);
+        let copy = sent.unwrap().unsent_copy.expect("the copy");
+
+        let (server, mut sender) = sender(2).await;
+        let send = async move { sender.send_copy(&copy, 1).await };
+        let (messages, sent) = futures::join!(serve(server, [SENT]), send);
+        assert_eq!(messages, [(OWN, HashSet::from([1]))]);
+        sent.unwrap();
     }
 }

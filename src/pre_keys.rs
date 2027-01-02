@@ -477,7 +477,7 @@ fn wrap_next(id: u32) -> u32 {
 const ARCHIVE_AGE: chrono::Duration = chrono::Duration::days(30);
 const STALE_AGE: chrono::Duration = chrono::Duration::days(90);
 const PRE_KEY_MEDIUM_MAX_VALUE: u32 = 0xFFFFFF;
-pub(crate) const PRE_KEY_BATCH_SIZE: u32 = 100;
+pub(crate) const PRE_KEY_BATCH_SIZE: u32 = 25;
 /// Minimum amount of active and stale keys combined to ensure
 /// stale keys are never removed prematurely: two batches, so the
 /// superseded generation survives until the one after it arrives.
@@ -606,9 +606,10 @@ where
 mod tests {
     use chrono::{DateTime, Utc};
     use futures::{future::Either, pin_mut};
-    use libsignal_protocol::InMemSignalProtocolStore;
+    use libsignal_protocol::{InMemSignalProtocolStore, ServiceIdKind};
 
     use super::*;
+    use crate::{websocket::tests::connect, AccountManager};
 
     type Result<T> = std::result::Result<T, SignalProtocolError>;
 
@@ -782,5 +783,31 @@ mod tests {
             }
         }
         assert_eq!(turns, 5);
+    }
+
+    #[tokio::test]
+    async fn a_server_without_keys_gets_25_of_each_kind() {
+        let (mut server, ws) = connect().await;
+        let service = ws.unidentified_push_service.clone();
+        let mut account = AccountManager::new(service, ws, None);
+        let uploads = async {
+            let asked = server.next().await.unwrap().request.unwrap();
+            assert_eq!(asked.path(), "/v2/keys?identity=ACI");
+            server
+                .answer(asked.id, 200, r#"{"count":0,"pqCount":0}"#)
+                .await;
+            let upload = server.next().await.unwrap().request.unwrap();
+            server.answer(upload.id, 200, "").await;
+            serde_json::from_slice::<serde_json::Value>(upload.body()).unwrap()
+        };
+        let (mut store, _) = store();
+        let (upload, replenished) = futures::join!(
+            uploads,
+            account.replenish_one_time_pre_keys(&mut store, ServiceIdKind::Aci),
+        );
+        assert!(replenished.unwrap());
+        for kind in ["preKeys", "pqPreKeys"] {
+            assert_eq!(upload[kind].as_array().unwrap().len(), 25, "{kind}");
+        }
     }
 }

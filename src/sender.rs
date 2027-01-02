@@ -418,11 +418,13 @@ where
             .await;
 
         let needs_sync = match &result {
-            Ok(SentMessage { needs_sync, .. }) => *needs_sync,
-            _ => false,
+            Ok(SentMessage { needs_sync, .. }) => {
+                *needs_sync || is_multi_device
+            },
+            Err(_) => false,
         };
 
-        if needs_sync || is_multi_device {
+        if needs_sync {
             let sync_body = if sync_message {
                 Some(content_body)
             } else {
@@ -1339,5 +1341,26 @@ mod tests {
     async fn a_message_is_sent_again_without_a_stale_session() {
         assert_sent_again_to_the_first_device((410, r#"{"staleDevices":[2]}"#))
             .await;
+    }
+
+    /// What a linked device sends, and what becomes of it.
+    async fn send_with_a_copy(
+        answers: &[(u32, &'static str)],
+    ) -> (Vec<(Uuid, HashSet<u64>)>, SendMessageResult) {
+        let (server, mut sender) = sender(2).await;
+        let send = async move { send(&mut sender).await };
+        futures::join!(serve(server, answers.to_vec()), send)
+    }
+
+    #[tokio::test]
+    async fn a_refused_message_has_no_copy() {
+        let (messages, sent) = send_with_a_copy(&[(500, "")]).await;
+        assert_eq!(messages, [(PEER, HashSet::from([1, 2]))]);
+        assert!(matches!(
+            sent,
+            Err(MessageSenderError::ServiceError(
+                ServiceError::UnhandledResponseCode { .. }
+            ))
+        ));
     }
 }

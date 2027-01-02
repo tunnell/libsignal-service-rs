@@ -1140,3 +1140,204 @@ where
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, collections::VecDeque};
+
+    use libsignal_protocol::{
+        kem, process_prekey_bundle, GenericSignedPreKey,
+        InMemSignalProtocolStore, KeyPair, KyberPreKeyRecord, PreKeyBundle,
+        ProtocolAddress, SessionStore,
+    };
+
+    use super::*;
+    use crate::{
+        proto::DataMessage,
+        websocket::tests::{connect, Server},
+    };
+
+    const OWN: Uuid = Uuid::from_u128(1);
+    const PEER: Uuid = Uuid::from_u128(2);
+
+    type Sender = MessageSender<InMemSignalProtocolStore>;
+
+    thread_local! {
+        static DELETED: RefCell<Vec<ProtocolAddress>> =
+            const { RefCell::new(vec![]) };
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl SessionStoreExt for InMemSignalProtocolStore {
+        async fn get_sub_device_sessions(
+            &self,
+            name: &ServiceId,
+        ) -> Result<Vec<DeviceId>, SignalProtocolError> {
+            let second = device(2);
+            let address = name.to_protocol_address(second);
+            let has_session = self.load_session(&address).await?.is_some()
+                && !DELETED.with_borrow(|deleted| deleted.contains(&address));
+            Ok(has_session.then_some(second).into_iter().collect())
+        }
+
+        async fn delete_session(
+            &self,
+            address: &ProtocolAddress,
+        ) -> Result<(), SignalProtocolError> {
+            DELETED.with_borrow_mut(|deleted| deleted.push(address.clone()));
+            Ok(())
+        }
+
+        async fn delete_all_sessions(
+            &self,
+            _: &ServiceId,
+        ) -> Result<usize, SignalProtocolError> {
+            unimplemented!()
+        }
+    }
+
+    fn device(id: u32) -> DeviceId {
+        DeviceId::try_from(id).unwrap()
+    }
+
+    fn address(of: Uuid, id: u32) -> ProtocolAddress {
+        ServiceId::from(Aci::from(of))
+            .to_protocol_address(device(id))
+            .unwrap()
+    }
+
+    fn bundle(of: DeviceId, identity: &IdentityKeyPair) -> PreKeyBundle {
+        let signed = KeyPair::generate(&mut rng()).public_key;
+        let signature = identity
+            .private_key()
+            .calculate_signature(&signed.serialize(), &mut rng())
+            .unwrap();
+        let kyber = KyberPreKeyRecord::generate(
+            kem::KeyType::Kyber1024,
+            1.into(),
+            identity.private_key(),
+        )
+        .unwrap();
+        PreKeyBundle::new(
+            1,
+            of,
+            None,
+            1.into(),
+            signed,
+            signature.into(),
+            1.into(),
+            kyber.public_key().unwrap(),
+            kyber.signature().unwrap(),
+            *identity.identity_key(),
+        )
+        .unwrap()
+    }
+
+    /// Has sessions with both devices of [`PEER`] and the first one of [`OWN`].
+    async fn sender(own_device: u32) -> (Server, Sender) {
+        let own = IdentityKeyPair::generate(&mut rng());
+        let peer = IdentityKeyPair::generate(&mut rng());
+        let local = address(OWN, own_device);
+        let mut store = InMemSignalProtocolStore::new(own, 1).unwrap();
+        for (of, id, identity) in
+            [(PEER, 1, &peer), (PEER, 2, &peer), (OWN, 1, &own)]
+        {
+            process_prekey_bundle(
+                &address(of, id),
+                &local,
+                &mut store.session_store,
+                &mut store.identity_store,
+                &bundle(device(id), identity),
+                SystemTime::now(),
+                &mut rng(),
+            )
+            .await
+            .unwrap();
+        }
+
+        let (server, ws) = connect().await;
+        let (_, unidentified_ws) = connect().await;
+        let sender = MessageSender::new(
+            ws.clone(),
+            unidentified_ws,
+            ws.unidentified_push_service.clone(),
+            ServiceCipher::new(store.clone(), vec![], local),
+            store,
+            OWN,
+            Uuid::from_u128(3),
+            own,
+            None,
+            device(own_device),
+        );
+        (server, sender)
+    }
+
+    async fn send(sender: &mut Sender) -> SendMessageResult {
+        let peer = Aci::from(PEER).into();
+        let message = DataMessage::default();
+        sender
+            .send_message(&peer, None, message, 1, false, false)
+            .await
+    }
+
+    const SENT: (u32, &str) = (200, r#"{"needsSync":false}"#);
+
+    /// Gives these answers, then closes the connection at the next message.
+    /// Returns to whom and to which devices each message went.
+    async fn serve(
+        mut server: Server,
+        answers: impl Into<VecDeque<(u32, &str)>>,
+    ) -> Vec<(Uuid, HashSet<u64>)> {
+        let mut answers = answers.into();
+        let mut messages = vec![];
+        while let Some(message) = server.next().await {
+            let request = message.request.unwrap();
+            let Some(to) = request.path().strip_prefix("/v1/messages/") else {
+                panic!("unexpected request {request:?}");
+            };
+            let body: serde_json::Value =
+                serde_json::from_slice(request.body()).unwrap();
+            let devices = body["messages"].as_array().unwrap().iter();
+            let devices = devices.map(|message| {
+                message["destinationDeviceId"].as_u64().unwrap()
+            });
+            messages.push((to.parse().unwrap(), devices.collect()));
+            match answers.pop_front() {
+                Some((status, body)) => {
+                    server.answer(request.id, status, body).await
+                },
+                None => break,
+            }
+        }
+        messages
+    }
+
+    async fn assert_sent_again_to_the_first_device(refusal: (u32, &str)) {
+        let (server, mut sender) = sender(1).await;
+        let send = async move { send(&mut sender).await };
+        let (messages, sent) =
+            futures::join!(serve(server, [refusal, SENT]), send);
+        sent.unwrap();
+
+        assert_eq!(
+            messages,
+            [(PEER, HashSet::from([1, 2])), (PEER, HashSet::from([1]))]
+        );
+        assert_eq!(DELETED.take(), [address(PEER, 2)]);
+    }
+
+    #[tokio::test]
+    async fn a_message_is_sent_again_without_a_device_that_is_gone() {
+        assert_sent_again_to_the_first_device((
+            409,
+            r#"{"missingDevices":[],"extraDevices":[2]}"#,
+        ))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_message_is_sent_again_without_a_stale_session() {
+        assert_sent_again_to_the_first_device((410, r#"{"staleDevices":[2]}"#))
+            .await;
+    }
+}

@@ -1,8 +1,7 @@
 use libsignal_core::DeviceId;
-use libsignal_net_grpc::proto::chat::device::{
-    devices_client::DevicesClient, RemoveDeviceRequest,
-};
+use reqwest::Method;
 
+use crate::push_service::response::SignalServiceResponse;
 use crate::websocket::{self, SignalWebSocket};
 
 use super::ServiceError;
@@ -12,11 +11,12 @@ impl SignalWebSocket<websocket::Identified> {
         &mut self,
         id: DeviceId,
     ) -> Result<(), ServiceError> {
-        DevicesClient::new(self.grpc.authenticated()?)
-            .remove_device(RemoveDeviceRequest {
-                id: u8::from(id).into(),
-            })
+        self.http_request(Method::DELETE, format!("/v1/devices/{}", id))?
+            .send()
+            .await?
+            .service_error_for_status()
             .await?;
+
         Ok(())
     }
 }

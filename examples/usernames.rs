@@ -46,6 +46,10 @@ async fn main() -> Result<()> {
         tracing_subscriber::fmt().init();
     }
 
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .expect("no other provider");
+
     let servers = if args.staging {
         SignalServers::Staging
     } else {

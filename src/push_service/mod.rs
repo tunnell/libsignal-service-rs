@@ -83,18 +83,13 @@ pub struct PushService {
 }
 
 impl PushService {
+    /// The application installs the rustls `CryptoProvider` before this.
     pub fn new(
         env: SignalServers,
         credentials: Option<ServiceCredentials>,
         user_agent: impl AsRef<str>,
     ) -> Self {
         let cfg: ServiceConfiguration = env.into();
-
-        // Use the aws-lc-rs provider except if the application already installed one.
-        if rustls::crypto::CryptoProvider::get_default().is_none() {
-            let _ =
-                rustls::crypto::aws_lc_rs::default_provider().install_default();
-        }
 
         let client = reqwest::ClientBuilder::new()
             .tls_certs_only(cfg.certificate_authorities.iter().map(|ca| {
@@ -361,6 +356,8 @@ mod tests {
 
     #[test]
     fn create_clients() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
         let environments = &[SignalServers::Staging, SignalServers::Production];
 
         for env in environments {

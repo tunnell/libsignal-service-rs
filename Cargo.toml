@@ -53,7 +53,6 @@ reqwest = { version = "0.13", default-features = false, features = [
   "rustls-no-provider",
   "stream",
 ] }
-rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
 reqwest-websocket = { version = "0.6.0", features = ["json"] }
 
 tracing = { version = "0.1", features = ["log"] }
@@ -67,6 +66,7 @@ prost-build = "0.14"
 [dev-dependencies]
 regex = "1"
 anyhow = "1.0"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
 tokio = { version = "1.0", features = ["macros", "rt"] }
 clap = { version = "4.4", features = ["derive"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

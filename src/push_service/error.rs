@@ -207,12 +207,6 @@ pub enum ServiceError {
     #[error("CDSI lookup error: {0}")]
     #[cfg(feature = "cdsi")]
     CdsiLookupError(#[from] libsignal_net::cdsi::LookupError),
-
-    #[error("gRPC error: {0}")]
-    Grpc(Box<tonic::Status>),
-
-    #[error("gRPC transport error: {0}")]
-    GrpcTransport(#[from] tonic::transport::Error),
 }
 
 impl From<signal_crypto::HpkeError> for ServiceError {

@@ -16,7 +16,6 @@ use tokio::time::Instant;
 use tracing::debug;
 
 use crate::configuration::SignalServers;
-use crate::grpc::GrpcChannels;
 use crate::prelude::PushService;
 use crate::proto::{
     web_socket_message, WebSocketMessage, WebSocketRequestMessage,
@@ -82,7 +81,6 @@ pub struct SignalWebSocket<C: WebSocketType> {
     _type: PhantomData<C>,
     // XXX: at the end of the migration, this should be CDN operations only
     pub(crate) unidentified_push_service: PushService,
-    grpc: GrpcChannels,
     inner: Arc<Mutex<SignalWebSocketInner>>,
     request_sink: mpsc::Sender<(
         WebSocketRequestMessage,
@@ -369,7 +367,6 @@ impl<C: WebSocketType> SignalWebSocket<C> {
 
     pub fn new(
         ws: WebSocket,
-        grpc: GrpcChannels,
         keep_alive_path: String,
         unidentified_push_service: PushService,
     ) -> (Self, impl Future<Output = ()>) {
@@ -405,7 +402,6 @@ impl<C: WebSocketType> SignalWebSocket<C> {
                 _type: PhantomData,
                 request_sink: outgoing_request_sink,
                 unidentified_push_service,
-                grpc,
                 inner: Arc::new(Mutex::new(SignalWebSocketInner {
                     stream: Some(SignalRequestStream {
                         inner: incoming_request_stream,

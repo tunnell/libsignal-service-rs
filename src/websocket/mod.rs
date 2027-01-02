@@ -12,7 +12,7 @@ use futures::prelude::*;
 use futures::stream::FuturesUnordered;
 use reqwest::Method;
 use reqwest_websocket::WebSocket;
-use tokio::time::Instant;
+use tokio::time::{Instant, MissedTickBehavior};
 use tracing::debug;
 
 use crate::configuration::SignalServers;
@@ -235,36 +235,12 @@ impl SignalWebSocketProcess {
             Instant::now() + push_service::KEEPALIVE_TIMEOUT_SECONDS,
             push_service::KEEPALIVE_TIMEOUT_SECONDS,
         );
+        // Catching up on missed ticks would leave the server no time to answer.
+        ka_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         loop {
-            futures::select! {
-                _ = ka_interval.tick().fuse() => {
-                    use prost::Message;
-                    if !self.outgoing_keep_alive_set.is_empty() {
-                        tracing::warn!("Websocket will be closed due to failed keepalives.");
-                        if let Err(e) = self.ws.close(reqwest_websocket::CloseCode::Away, None).await {
-                            tracing::debug!("Could not close WebSocket: {:?}", e);
-                        }
-                        self.outgoing_keep_alive_set.clear();
-                        break;
-                    }
-                    tracing::debug!("sending keep-alive");
-                    let request = WebSocketRequestMessage::new(Method::GET)
-                        .id(self.next_request_id())
-                        .path(&self.keep_alive_path)
-                        .build();
-                    self.outgoing_keep_alive_set.insert(request.id.unwrap());
-                    let msg = WebSocketMessage {
-                        r#type: Some(web_socket_message::Type::Request.into()),
-                        request: Some(request),
-                        ..Default::default()
-                    };
-                    let buffer = msg.encode_to_vec();
-                    if let Err(e) = self.ws.send(reqwest_websocket::Message::Binary(buffer.into())).await {
-                        tracing::info!("Websocket sink has closed: {:?}.", e);
-                        break;
-                    };
-                },
+            // In order: an answer that has arrived must be read before the keepalive check.
+            futures::select_biased! {
                 // Process requests from the application, forward them to Signal
                 x = self.requests.next() => {
                     match x {
@@ -353,6 +329,33 @@ impl SignalWebSocketProcess {
                         }
                     }
                 }
+                _ = ka_interval.tick().fuse() => {
+                    use prost::Message;
+                    if !self.outgoing_keep_alive_set.is_empty() {
+                        tracing::warn!("Websocket will be closed due to failed keepalives.");
+                        if let Err(e) = self.ws.close(reqwest_websocket::CloseCode::Away, None).await {
+                            tracing::debug!("Could not close WebSocket: {:?}", e);
+                        }
+                        self.outgoing_keep_alive_set.clear();
+                        break;
+                    }
+                    tracing::debug!("sending keep-alive");
+                    let request = WebSocketRequestMessage::new(Method::GET)
+                        .id(self.next_request_id())
+                        .path(&self.keep_alive_path)
+                        .build();
+                    self.outgoing_keep_alive_set.insert(request.id.unwrap());
+                    let msg = WebSocketMessage {
+                        r#type: Some(web_socket_message::Type::Request.into()),
+                        request: Some(request),
+                        ..Default::default()
+                    };
+                    let buffer = msg.encode_to_vec();
+                    if let Err(e) = self.ws.send(reqwest_websocket::Message::Binary(buffer.into())).await {
+                        tracing::info!("Websocket sink has closed: {:?}.", e);
+                        break;
+                    };
+                },
             }
         }
         Ok(())
@@ -514,6 +517,7 @@ impl WebSocketResponseMessage {
 pub(crate) mod tests {
     use super::*;
     use prost::Message as _;
+    use std::time::Duration;
     use tokio::net::{TcpListener, TcpStream};
     use tokio_tungstenite::{
         accept_async, tungstenite::Message, WebSocketStream,
@@ -542,6 +546,8 @@ pub(crate) mod tests {
         (Server(server), ws)
     }
 
+    const INTERVAL: Duration = push_service::KEEPALIVE_TIMEOUT_SECONDS;
+
     /// Lets everything that is ready run, without letting time pass.
     pub(crate) async fn settle() {
         for _ in 0..1000 {
@@ -565,6 +571,34 @@ pub(crate) mod tests {
         async fn send(&mut self, message: WebSocketMessage) {
             let frame = Message::Binary(message.encode_to_vec().into());
             self.0.send(frame).await.unwrap();
+        }
+
+        async fn keepalive_after(&mut self, time: Duration) -> Option<u64> {
+            tokio::time::advance(time).await;
+            settle().await;
+            let request = self.next().await.and_then(|m| m.request);
+            let request = request.expect("a keepalive");
+            assert_eq!(request.path(), "/v1/keepalive");
+            request.id
+        }
+
+        pub(crate) async fn answer(
+            &mut self,
+            id: Option<u64>,
+            status: u32,
+            body: &str,
+        ) {
+            self.send(WebSocketMessage {
+                r#type: Some(web_socket_message::Type::Response.into()),
+                response: Some(WebSocketResponseMessage {
+                    id,
+                    status: Some(status),
+                    body: Some(body.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await;
         }
 
         /// The next message of the client, `None` once the connection is over.
@@ -600,5 +634,26 @@ pub(crate) mod tests {
 
         let answer = server.next().await.expect("still connected");
         assert_eq!(answer.response.unwrap().id, Some(1));
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_read_before_the_next_keepalive() {
+        let (mut server, _ws) = connect::<Identified>().await;
+        tokio::time::pause();
+        settle().await;
+        for _ in 0..20 {
+            let id = server.keepalive_after(INTERVAL).await;
+            // Not read by the client before the next round moves the clock.
+            server.answer(id, 200, "").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn missed_keepalives_are_sent_as_one() {
+        let (mut server, _ws) = connect::<Identified>().await;
+        tokio::time::pause();
+        settle().await;
+        server.keepalive_after(10 * INTERVAL).await;
+        assert!(server.next().now_or_never().is_none());
     }
 }

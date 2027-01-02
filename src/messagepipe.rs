@@ -179,6 +179,8 @@ impl MessagePipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::websocket::tests::{connect, settle, Server};
+    use futures::stream::LocalBoxStream;
 
     /// A handle, and what the websocket would send the server for it.
     fn handle() -> (AckHandle, oneshot::Receiver<WebSocketResponseMessage>) {
@@ -216,5 +218,172 @@ mod tests {
         let (ack, acked) = handle();
         ack.ack();
         assert!(acked.await.is_ok());
+    }
+
+    const MESSAGE: &str = "/api/v1/message";
+    const QUEUE_EMPTY: &str = "/api/v1/queue/empty";
+
+    type Identified = SignalWebSocket<websocket::Identified>;
+
+    struct Connection {
+        server: Server,
+        items: LocalBoxStream<'static, Result<Incoming, ServiceError>>,
+    }
+
+    async fn receive() -> (Connection, Identified) {
+        let (server, ws) = connect().await;
+        let items = MessagePipe::from_socket(ws.clone()).stream();
+        let items = items.boxed_local();
+        (Connection { server, items }, ws)
+    }
+
+    impl Connection {
+        async fn request(
+            &mut self,
+            id: u64,
+            path: &str,
+            body: Option<Vec<u8>>,
+        ) {
+            let request = WebSocketRequestMessage {
+                id: Some(id),
+                verb: Some("PUT".into()),
+                path: Some(path.into()),
+                body,
+                ..Default::default()
+            };
+            self.server.request(request).await;
+        }
+
+        async fn envelope(&mut self, id: u64) {
+            let envelope = Envelope {
+                client_timestamp: Some(id),
+                ..Default::default()
+            };
+            self.request(id, MESSAGE, Some(envelope.encode_to_vec()))
+                .await;
+        }
+
+        async fn handle_of(&mut self, id: u64) -> AckHandle {
+            match self.items.next().await {
+                Some(Ok(Incoming::Envelope { envelope, ack })) => {
+                    assert_eq!(envelope.client_timestamp, Some(id));
+                    ack
+                },
+                other => panic!("envelope {id} expected, got {other:?}"),
+            }
+        }
+
+        /// What has reached the server, up to now or to the end of the connection.
+        async fn sent(&mut self) -> Vec<WebSocketMessage> {
+            settle().await;
+            let mut sent = vec![];
+            while let Some(Some(message)) = self.server.next().now_or_never() {
+                sent.push(message);
+            }
+            sent
+        }
+
+        async fn answers(&mut self) -> Vec<(u64, u32)> {
+            let sent = self.sent().await.into_iter();
+            let mut answers: Vec<_> = sent
+                .filter_map(|message| message.response)
+                .map(|response| (response.id(), response.status()))
+                .collect();
+            answers.sort();
+            answers
+        }
+    }
+
+    #[tokio::test]
+    async fn every_request_is_answered_once_and_an_envelope_by_its_handle() {
+        let (mut connection, _ws) = receive().await;
+        connection.envelope(1).await;
+        connection.request(2, MESSAGE, Some(vec![0xff])).await;
+        connection.request(3, MESSAGE, None).await;
+        connection.request(4, QUEUE_EMPTY, None).await;
+        connection.request(5, "/api/v1/unknown", None).await;
+        connection.envelope(6).await;
+
+        let first = connection.handle_of(1).await;
+        assert!(matches!(connection.items.next().await, Some(Err(_))));
+        assert!(matches!(connection.items.next().await, Some(Err(_))));
+        assert!(matches!(
+            connection.items.next().await,
+            Some(Ok(Incoming::QueueEmpty))
+        ));
+        let last = connection.handle_of(6).await;
+        assert_eq!(
+            connection.answers().await,
+            [(2, 500), (3, 500), (4, 200), (5, 400)]
+        );
+
+        first.ack();
+        assert_eq!(connection.answers().await, [(1, 200)]);
+        drop(last);
+        assert_eq!(connection.answers().await, [(6, 500)]);
+    }
+
+    #[tokio::test]
+    async fn what_came_before_a_close_is_handed_out_and_not_answered() {
+        let (mut connection, _ws) = receive().await;
+        connection.envelope(1).await;
+        connection.envelope(2).await;
+        connection.request(3, QUEUE_EMPTY, None).await;
+        connection.server.close().await;
+
+        let first = connection.handle_of(1).await;
+        let second = connection.handle_of(2).await;
+        assert!(matches!(
+            connection.items.next().await,
+            Some(Ok(Incoming::QueueEmpty))
+        ));
+        assert!(connection.items.next().await.is_none());
+        first.ack();
+        second.ack();
+        assert_eq!(connection.answers().await, []);
+    }
+
+    #[tokio::test]
+    async fn answers_are_sent_while_a_handle_to_the_websocket_is_left() {
+        for (left, answers) in [(true, vec![(1, 200)]), (false, vec![])] {
+            let (mut connection, ws) = receive().await;
+            connection.envelope(1).await;
+            let first = connection.handle_of(1).await;
+            connection.items = stream::pending().boxed_local();
+            let _ws = left.then_some(ws);
+            first.ack();
+            assert_eq!(connection.answers().await, answers);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_stream_leaves_the_connection_open() {
+        let (mut connection, mut ws) = receive().await;
+        for id in 1..=3 {
+            connection.envelope(id).await;
+        }
+        let first = connection.handle_of(1).await;
+        settle().await;
+        connection.items = stream::pending().boxed_local();
+        assert_eq!(connection.answers().await, [(2, 500)]);
+        first.ack();
+        assert_eq!(connection.answers().await, [(1, 200)]);
+
+        connection.envelope(4).await;
+        assert_eq!(connection.answers().await, []);
+        assert!(!ws.is_closed());
+        let request = WebSocketRequestMessage {
+            id: Some(5),
+            ..Default::default()
+        };
+        let _ = ws.request(request).now_or_never();
+        let requests: Vec<_> = connection
+            .sent()
+            .await
+            .into_iter()
+            .filter_map(|message| message.request)
+            .map(|request| request.id())
+            .collect();
+        assert_eq!(requests, [5]);
     }
 }

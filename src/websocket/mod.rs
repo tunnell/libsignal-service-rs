@@ -601,6 +601,10 @@ pub(crate) mod tests {
             .await;
         }
 
+        pub(crate) async fn close(&mut self) {
+            self.0.close(None).await.unwrap();
+        }
+
         /// The next message of the client, `None` once the connection is over.
         pub(crate) async fn next(&mut self) -> Option<WebSocketMessage> {
             match self.0.next().await {

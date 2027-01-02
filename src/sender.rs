@@ -439,15 +439,19 @@ where
             };
             if let Some(body) = sync_body {
                 debug!("sending multi-device sync message");
-                self.try_send_message(
-                    self.local_aci.into(),
-                    None,
-                    &body,
-                    timestamp,
-                    false,
-                    false,
-                )
-                .await?;
+                if let Err(error) = self
+                    .try_send_message(
+                        self.local_aci.into(),
+                        None,
+                        &body,
+                        timestamp,
+                        false,
+                        false,
+                    )
+                    .await
+                {
+                    error!(%error, "failed to send a synchronization message");
+                }
             }
         }
 
@@ -1362,5 +1366,19 @@ mod tests {
                 ServiceError::UnhandledResponseCode { .. }
             ))
         ));
+    }
+
+    fn assert_message_and_copy(messages: Vec<(Uuid, HashSet<u64>)>) {
+        assert_eq!(
+            messages,
+            [(PEER, HashSet::from([1, 2])), (OWN, HashSet::from([1]))]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_is_sent_when_only_the_copy_is_refused() {
+        let (messages, sent) = send_with_a_copy(&[SENT, (500, "")]).await;
+        assert_message_and_copy(messages);
+        assert_eq!(sent.unwrap().recipient, Aci::from(PEER));
     }
 }

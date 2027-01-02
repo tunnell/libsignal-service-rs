@@ -22,7 +22,7 @@ use crate::proto::{
     web_socket_message, WebSocketMessage, WebSocketRequestMessage,
     WebSocketResponseMessage,
 };
-use crate::push_service::{self, ServiceError};
+use crate::push_service::{self, ServiceError, SignalServiceResponse};
 
 pub mod account;
 pub mod calling;
@@ -482,6 +482,25 @@ impl<C: WebSocketType> SignalWebSocket<C> {
                 }),
             }
         }
+    }
+
+    pub(crate) async fn request_json_with<T, F, Fut>(
+        &mut self,
+        r: WebSocketRequestMessage,
+        decode: F,
+    ) -> Result<T, ServiceError>
+    where
+        for<'de> T: serde::Deserialize<'de>,
+        F: FnOnce(WebSocketResponseMessage) -> Fut + Send,
+        Fut: Future<Output = Result<WebSocketResponseMessage, ServiceError>>
+            + Send,
+    {
+        self.request(r)
+            .await?
+            .service_error_for_status_with(decode)
+            .await?
+            .json()
+            .await
     }
 }
 

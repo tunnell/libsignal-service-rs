@@ -5,6 +5,7 @@ use crate::{
     configuration::{Endpoint, ServiceCredentials, SignalServers},
     grpc::GrpcChannels,
     prelude::ServiceConfiguration,
+    utils::serde_device_id_vec,
     websocket::{SignalWebSocket, WebSocketType},
 };
 
@@ -58,14 +59,19 @@ pub enum AvatarWrite<C> {
     NoAvatar,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MismatchedDevices {
+    #[serde(with = "serde_device_id_vec")]
     pub missing_devices: Vec<DeviceId>,
+    #[serde(with = "serde_device_id_vec")]
     pub extra_devices: Vec<DeviceId>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StaleDevices {
+    #[serde(with = "serde_device_id_vec")]
     pub stale_devices: Vec<DeviceId>,
 }
 

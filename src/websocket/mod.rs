@@ -157,12 +157,11 @@ impl SignalWebSocketProcess {
             (Type::Request, Some(request), _) => {
                 let (sink, recv) = oneshot::channel();
                 tracing::trace!("sending request with body");
-                self.request_sink.send((request, sink)).await.map_err(
-                    |_| ServiceError::WsClosing {
-                        reason: "request handler failed",
-                    },
-                )?;
-                self.outgoing_responses.push(Box::pin(recv));
+                if self.request_sink.send((request, sink)).await.is_ok() {
+                    self.outgoing_responses.push(Box::pin(recv));
+                } else {
+                    tracing::debug!("nobody takes requests, left unanswered");
+                }
 
                 Ok(())
             },
@@ -508,5 +507,98 @@ impl WebSocketResponseMessage {
             .as_ref()
             .ok_or(ServiceError::UnsupportedContent)
             .and_then(|b| serde_json::from_slice(b).map_err(Into::into))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use prost::Message as _;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_tungstenite::{
+        accept_async, tungstenite::Message, WebSocketStream,
+    };
+
+    /// The other end of a [`SignalWebSocket`].
+    pub(crate) struct Server(WebSocketStream<TcpStream>);
+
+    pub(crate) async fn connect<C: WebSocketType>(
+    ) -> (Server, SignalWebSocket<C>) {
+        crate::push_service::tests::install_tls_provider();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            accept_async(stream).await.unwrap()
+        };
+        let (server, ws) =
+            futures::join!(server, reqwest_websocket::websocket(url));
+        let (ws, task) = SignalWebSocket::new(
+            ws.unwrap(),
+            "/v1/keepalive".into(),
+            PushService::new(SignalServers::Staging, None, ""),
+        );
+        tokio::spawn(task);
+        (Server(server), ws)
+    }
+
+    /// Lets everything that is ready run, without letting time pass.
+    pub(crate) async fn settle() {
+        for _ in 0..1000 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    impl Server {
+        pub(crate) async fn request(
+            &mut self,
+            request: WebSocketRequestMessage,
+        ) {
+            self.send(WebSocketMessage {
+                r#type: Some(web_socket_message::Type::Request.into()),
+                request: Some(request),
+                ..Default::default()
+            })
+            .await;
+        }
+
+        async fn send(&mut self, message: WebSocketMessage) {
+            let frame = Message::Binary(message.encode_to_vec().into());
+            self.0.send(frame).await.unwrap();
+        }
+
+        /// The next message of the client, `None` once the connection is over.
+        pub(crate) async fn next(&mut self) -> Option<WebSocketMessage> {
+            match self.0.next().await {
+                Some(Ok(Message::Binary(frame))) => {
+                    Some(WebSocketMessage::decode(frame).unwrap())
+                },
+                Some(Ok(Message::Close(_)) | Err(_)) | None => None,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_sent_when_nobody_takes_the_next_request() {
+        let (mut server, mut ws) = connect::<Identified>().await;
+        let request = |id| WebSocketRequestMessage {
+            id: Some(id),
+            ..Default::default()
+        };
+
+        let mut requests = ws.take_request_stream().unwrap();
+        server.request(request(1)).await;
+        let (_, responder) = requests.next().await.unwrap();
+        drop(requests);
+        server.request(request(2)).await;
+        settle().await;
+        let _ = responder.send(WebSocketResponseMessage {
+            id: Some(1),
+            ..Default::default()
+        });
+
+        let answer = server.next().await.expect("still connected");
+        assert_eq!(answer.response.unwrap().id, Some(1));
     }
 }

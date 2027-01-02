@@ -350,13 +350,17 @@ pub(crate) mod protobuf {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::configuration::SignalServers;
     use bytes::{Buf, Bytes};
 
+    pub(crate) fn install_tls_provider() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+
     #[test]
     fn create_clients() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        install_tls_provider();
 
         let environments = &[SignalServers::Staging, SignalServers::Production];
 

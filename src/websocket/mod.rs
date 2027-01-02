@@ -38,6 +38,9 @@ mod usernames;
 
 pub use request::WebSocketRequestMessageBuilder;
 
+/// With this many unanswered, the next tick closes the connection.
+const MAX_OUTSTANDING_KEEPALIVES: usize = 3;
+
 type RequestStreamItem = (
     WebSocketRequestMessage,
     oneshot::Sender<WebSocketResponseMessage>,
@@ -331,7 +334,7 @@ impl SignalWebSocketProcess {
                 }
                 _ = ka_interval.tick().fuse() => {
                     use prost::Message;
-                    if !self.outgoing_keep_alive_set.is_empty() {
+                    if self.outgoing_keep_alive_set.len() >= MAX_OUTSTANDING_KEEPALIVES {
                         tracing::warn!("Websocket will be closed due to failed keepalives.");
                         if let Err(e) = self.ws.close(reqwest_websocket::CloseCode::Away, None).await {
                             tracing::debug!("Could not close WebSocket: {:?}", e);
@@ -645,6 +648,9 @@ pub(crate) mod tests {
         let (mut server, _ws) = connect::<Identified>().await;
         tokio::time::pause();
         settle().await;
+        for _ in 1..MAX_OUTSTANDING_KEEPALIVES {
+            server.keepalive_after(INTERVAL).await;
+        }
         for _ in 0..20 {
             let id = server.keepalive_after(INTERVAL).await;
             // Not read by the client before the next round moves the clock.
@@ -659,5 +665,24 @@ pub(crate) mod tests {
         settle().await;
         server.keepalive_after(10 * INTERVAL).await;
         assert!(server.next().now_or_never().is_none());
+    }
+
+    #[tokio::test]
+    async fn the_connection_is_closed_with_three_keepalives_unanswered() {
+        let (mut server, _ws) = connect::<Identified>().await;
+        tokio::time::pause();
+        settle().await;
+        for _ in 0..3 {
+            tokio::time::advance(Duration::from_secs(54)).await;
+            settle().await;
+            assert!(server.next().now_or_never().is_none());
+            server.keepalive_after(Duration::from_secs(1)).await;
+        }
+        tokio::time::advance(Duration::from_secs(54)).await;
+        settle().await;
+        assert!(server.next().now_or_never().is_none());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        settle().await;
+        assert!(matches!(server.next().now_or_never(), Some(None)));
     }
 }

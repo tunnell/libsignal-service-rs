@@ -25,7 +25,6 @@ use crate::proto::{
 use crate::push_service::{self, ServiceError};
 
 pub mod account;
-mod attachments;
 pub mod calling;
 #[cfg(feature = "cdsi")]
 pub mod directory;

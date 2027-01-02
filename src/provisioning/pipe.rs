@@ -109,7 +109,8 @@ impl ProvisioningPipe {
                         &BASE64_RELAXED.encode(
                             self.provisioning_cipher.public_key().serialize(),
                         ),
-                    );
+                    )
+                    .append_pair("capabilities", "backup5");
 
                 // acknowledge
                 responder
@@ -162,5 +163,48 @@ impl ProvisioningPipe {
 
         let combined = futures::stream::select(stream, runner.into_stream());
         combined.filter_map(|x| async { x })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use prost::Message;
+
+    use super::*;
+    use crate::websocket::tests::connect;
+
+    #[tokio::test]
+    async fn the_link_address_names_the_address_the_key_and_backup5() {
+        let (mut server, ws) = connect().await;
+        let pipe = ProvisioningPipe::from_socket(ws, &mut rand::rng());
+        let key = BASE64_RELAXED
+            .encode(pipe.provisioning_cipher.public_key().serialize());
+        let address = ProvisioningAddress {
+            address: Some("here".into()),
+        };
+        server
+            .request(WebSocketRequestMessage {
+                id: Some(1),
+                verb: Some("PUT".into()),
+                path: Some("/v1/address".into()),
+                body: Some(address.encode_to_vec()),
+                ..Default::default()
+            })
+            .await;
+
+        let mut steps = Box::pin(pipe.stream());
+        let Some(Ok(ProvisioningStep::Url(url))) = steps.next().await else {
+            panic!("no address");
+        };
+        let fields: Vec<_> = url.query_pairs().into_owned().collect();
+        let expected = [
+            ("uuid", "here"),
+            ("pub_key", &key),
+            ("capabilities", "backup5"),
+        ];
+        assert_eq!(
+            fields,
+            expected.map(|(name, value)| (name.into(), value.into()))
+        );
     }
 }
